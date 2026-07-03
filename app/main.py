@@ -56,9 +56,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    # Demo-only: allow local Vite dev servers even when Vite moves from 5173 to 5174.
+    # Demo-only: allow local Vite dev servers and Vercel preview/prod URLs.
     # Restrict this to exact production origins before exposing non-demo admin/debug routes.
-    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1):\d+$",
+    allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1):\d+|https://[a-z0-9-]+\.vercel\.app)$",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],

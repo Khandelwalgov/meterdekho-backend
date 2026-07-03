@@ -271,3 +271,9 @@ For a simple Ubuntu VPS demo:
 Future production hardening should add HTTPS where device support allows,
 stronger authentication, database migrations, backups, monitoring, and protected
 debug endpoints.
+
+## Frontend CORS
+
+For the current demo, CORS allows local Vite dev ports and Vercel app URLs such
+as `https://*.vercel.app`. Restrict this before exposing admin/debug routes in a
+production environment.
