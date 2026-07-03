@@ -79,7 +79,7 @@ def root() -> dict[str, str]:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def () -> dict[str, str]:
     settings = get_settings()
     return {"status": "ok", "service": settings.app_name}
 
