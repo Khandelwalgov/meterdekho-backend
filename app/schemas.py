@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 
 class MeterReadingDTO(BaseModel):
@@ -91,3 +91,84 @@ class MeterReadingDTO(BaseModel):
             return stripped
 
         return value
+
+
+def _truthy_command_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+    return False
+
+
+class MeterCommandRequest(BaseModel):
+    """One-shot relay command requested for one modem/device."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    MeterId: str
+    command: Literal["ON", "OFF", "NA"]
+    source: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_payload(cls, value):
+        if not isinstance(value, dict):
+            return value
+
+        data = dict(value)
+        if "MeterId" not in data:
+            for alias in ("meter_id", "meterId", "device_id", "DeviceId", "DeviceID"):
+                if alias in data:
+                    data["MeterId"] = data[alias]
+                    break
+
+        if "command" not in data and "action" in data:
+            data["command"] = data["action"]
+
+        if "command" not in data:
+            start_requested = _truthy_command_flag(data.get("start") or data.get("is_start"))
+            stop_requested = _truthy_command_flag(data.get("stop") or data.get("is_stop"))
+            if start_requested and not stop_requested:
+                data["command"] = "ON"
+            elif stop_requested and not start_requested:
+                data["command"] = "OFF"
+
+        return data
+
+    @field_validator("MeterId", mode="before")
+    @classmethod
+    def normalize_command_meter_id(cls, value):
+        if value is None:
+            return None
+
+        stripped = str(value).strip()
+        return stripped or None
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def normalize_command(cls, value):
+        if value is None:
+            return None
+
+        normalized = str(value).strip().upper()
+        if normalized == "START":
+            return "ON"
+        if normalized == "STOP":
+            return "OFF"
+        if normalized in {"ON", "OFF", "NA"}:
+            return normalized
+
+        return normalized
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def normalize_source(cls, value):
+        if value is None:
+            return None
+
+        stripped = str(value).strip()
+        return stripped or None

@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .models import API_RAW_LOG_COLUMNS, METER_READING_COLUMNS, MeterReading
+from .models import API_RAW_LOG_COLUMNS, METER_COMMAND_COLUMNS, METER_READING_COLUMNS, MeterCommand, MeterReading, utc_now_naive
 from .utils import model_to_dict
 
 
@@ -138,6 +138,51 @@ def get_latest_raw_log(db: Session | None) -> dict[str, Any] | None:
     return model_to_dict(log_entry, API_RAW_LOG_COLUMNS)
 
 
+def set_meter_command(db: Session | None, command_data: dict[str, Any]) -> dict[str, Any]:
+    normalized_data = {**command_data}
+    normalized_data.setdefault("UpdatedDate", utc_now_naive())
+    if _is_firestore():
+        from .firestore_store import set_meter_command_firestore
+
+        return set_meter_command_firestore(normalized_data)
+
+    from .crud import upsert_meter_command as upsert_meter_command_sql
+
+    command = upsert_meter_command_sql(_require_db(db), _filter_sql_command_data(normalized_data))
+    return model_to_dict(command, METER_COMMAND_COLUMNS)
+
+
+def get_meter_command(db: Session | None, meter_id: str) -> dict[str, Any] | None:
+    if _is_firestore():
+        from .firestore_store import get_meter_command_firestore
+
+        return get_meter_command_firestore(meter_id)
+
+    from .crud import get_latest_meter_command as get_latest_meter_command_sql
+
+    command = get_latest_meter_command_sql(_require_db(db), meter_id)
+    if command is None:
+        return None
+
+    return model_to_dict(command, METER_COMMAND_COLUMNS)
+
+def reset_meter_command_to_na(db: Session | None, device_id: str, *, source: str = "modem_poll") -> dict[str, Any]:
+    command_data = {
+        "DeviceId": device_id,
+        "Command": "NA",
+        "UpdatedDate": utc_now_naive(),
+        "source": source,
+    }
+    if _is_firestore():
+        from .firestore_store import reset_meter_command_firestore
+
+        return reset_meter_command_firestore(device_id, source=source)
+
+    from .crud import upsert_meter_command as upsert_meter_command_sql
+
+    command = upsert_meter_command_sql(_require_db(db), _filter_sql_command_data(command_data))
+    return model_to_dict(command, METER_COMMAND_COLUMNS)
+
 def _is_firestore() -> bool:
     return get_settings().storage_backend == "firestore"
 
@@ -152,3 +197,8 @@ def _require_db(db: Session | None) -> Session:
 def _filter_sql_reading_data(reading_data: dict[str, Any]) -> dict[str, Any]:
     supported_columns = set(MeterReading.__table__.columns.keys())
     return {key: value for key, value in reading_data.items() if key in supported_columns}
+
+
+def _filter_sql_command_data(command_data: dict[str, Any]) -> dict[str, Any]:
+    supported_columns = set(MeterCommand.__table__.columns.keys())
+    return {key: value for key, value in command_data.items() if key in supported_columns}

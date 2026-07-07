@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
@@ -13,6 +14,8 @@ from .config import get_settings
 
 METER_READINGS_COLLECTION = "meter_readings"
 API_RAW_LOGS_COLLECTION = "api_raw_logs"
+METER_COMMANDS_COLLECTION = "meter_commands"
+METER_COMMAND_EVENTS_COLLECTION = "meter_command_events"
 
 
 @lru_cache
@@ -93,6 +96,62 @@ def get_latest_raw_log_firestore() -> dict[str, Any] | None:
     return _latest_document(API_RAW_LOGS_COLLECTION, "received_at")
 
 
+def set_meter_command_firestore(command_data: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now_iso()
+    device_id = str(command_data["DeviceId"])
+    data = {
+        **command_data,
+        "DeviceId": device_id,
+        "MeterId": device_id,
+        "UpdatedDate": _normalize_firestore_datetime(command_data.get("UpdatedDate")) or now,
+        "storage_backend": "firestore",
+    }
+    document_id = _meter_command_doc_id(device_id)
+    client = get_firestore_client()
+    client.collection(METER_COMMANDS_COLLECTION).document(document_id).set(data, merge=True)
+
+    event_data = {
+        **data,
+        "current_command_id": document_id,
+        "event_at": now,
+    }
+    event_ref = client.collection(METER_COMMAND_EVENTS_COLLECTION).document()
+    event_ref.set(event_data)
+    return {"id": document_id, **data}
+
+
+def get_meter_command_firestore(device_id: str) -> dict[str, Any] | None:
+    document_id = _meter_command_doc_id(device_id)
+    snapshot = get_firestore_client().collection(METER_COMMANDS_COLLECTION).document(document_id).get()
+    if not getattr(snapshot, "exists", True):
+        return None
+
+    data = snapshot.to_dict() or {}
+    if not data:
+        return None
+
+    return {"id": snapshot.id, **data}
+
+
+def reset_meter_command_firestore(device_id: str, *, source: str = "modem_poll") -> dict[str, Any]:
+    now = utc_now_iso()
+    data = {
+        "DeviceId": device_id,
+        "MeterId": device_id,
+        "Command": "NA",
+        "UpdatedDate": now,
+        "source": source,
+        "raw_payload_json": f'{{"DeviceId":"{device_id}","Command":"NA","source":"{source}"}}',
+        "storage_backend": "firestore",
+    }
+    document_id = _meter_command_doc_id(device_id)
+    client = get_firestore_client()
+    client.collection(METER_COMMANDS_COLLECTION).document(document_id).set(data, merge=True)
+    event_ref = client.collection(METER_COMMAND_EVENTS_COLLECTION).document()
+    event_ref.set({**data, "current_command_id": document_id, "event_at": now})
+    return {"id": document_id, **data}
+
+
 def _latest_document(collection_name: str, order_field: str) -> dict[str, Any] | None:
     snapshots = (
         get_firestore_client()
@@ -124,3 +183,14 @@ def _documents(collection_name: str, order_field: str, limit_count: int) -> list
         documents.append({"id": snapshot.id, **data})
 
     return documents
+
+
+def _meter_command_doc_id(meter_id: str) -> str:
+    encoded = base64.urlsafe_b64encode(meter_id.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"meter_{encoded or 'empty'}"
+
+def _normalize_firestore_datetime(value: Any) -> Any:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+
+    return value

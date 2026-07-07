@@ -1,11 +1,11 @@
-"""Database operations for meter readings and raw request logs."""
+"""Database operations for meter readings, raw request logs, and meter commands."""
 
 from __future__ import annotations
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
-from .models import ApiRawLog, MeterReading
+from .models import ApiRawLog, MeterCommand, MeterReading
 
 
 def create_raw_log(
@@ -84,3 +84,29 @@ def get_meter_readings(db: Session, *, limit: int) -> list[MeterReading]:
 
 def get_latest_raw_log(db: Session) -> ApiRawLog | None:
     return db.query(ApiRawLog).order_by(desc(ApiRawLog.id)).first()
+
+
+def upsert_meter_command(db: Session, command_data: dict) -> MeterCommand:
+    device_id = str(command_data["DeviceId"])
+    command = db.query(MeterCommand).filter(MeterCommand.DeviceId == device_id).first()
+    if command is None:
+        command = MeterCommand(**command_data)
+    else:
+        command.Command = command_data["Command"]
+        command.UpdatedDate = command_data["UpdatedDate"]
+        command.source = command_data.get("source")
+        command.raw_payload_json = command_data.get("raw_payload_json")
+
+    db.add(command)
+    try:
+        db.commit()
+        db.refresh(command)
+    except Exception:
+        db.rollback()
+        raise
+
+    return command
+
+
+def get_latest_meter_command(db: Session, device_id: str) -> MeterCommand | None:
+    return db.query(MeterCommand).filter(MeterCommand.DeviceId == device_id).first()

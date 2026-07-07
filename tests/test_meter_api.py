@@ -15,7 +15,7 @@ from app.config import get_settings  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.identity_parser import decode_pcu_hex_payload, parse_identity_payload  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import ApiRawLog, MeterReading  # noqa: E402
+from app.models import ApiRawLog, MeterCommand, MeterReading  # noqa: E402
 from app.schemas import MeterReadingDTO  # noqa: E402
 
 
@@ -47,6 +47,10 @@ def latest_log() -> ApiRawLog | None:
     with SessionLocal() as db:
         return db.query(ApiRawLog).order_by(ApiRawLog.id.desc()).first()
 
+
+def latest_command() -> MeterCommand | None:
+    with SessionLocal() as db:
+        return db.query(MeterCommand).order_by(MeterCommand.ID.desc()).first()
 
 def reset_database() -> None:
     Base.metadata.drop_all(bind=engine)
@@ -444,6 +448,175 @@ def test_malformed_identity_returns_err_and_logs_failure():
     assert "IDENTITY" in log_entry.error_message
 
 
+def test_meter_command_set_peek_and_consume_sql():
+    reset_database()
+
+    with TestClient(app) as client:
+        off_response = client.post("/commands/meter", json={"MeterId": "CMD-1", "command": "stop"})
+        peek_response = client.get("/commands/meter", params={"DeviceId": "CMD-1"})
+        consume_response = client.get("/commands/meter/consume", params={"DeviceId": "CMD-1"})
+        after_consume_response = client.get("/commands/meter", params={"DeviceId": "CMD-1"})
+        on_response = client.post("/meter/command", json={"meter_id": "CMD-1", "start": True})
+        plain_response = client.get("/commands/meter/plain", params={"MeterId": "CMD-1"})
+        after_plain_response = client.get("/commands/meter", params={"MeterId": "CMD-1"})
+
+    assert off_response.status_code == 200
+    assert off_response.json()["DeviceId"] == "CMD-1"
+    assert off_response.json()["Command"] == "OFF"
+    assert off_response.json()["command"] == "OFF"
+    assert off_response.json()["start"] is False
+    assert off_response.json()["stop"] is True
+
+    assert peek_response.json()["Command"] == "OFF"
+    assert peek_response.json()["has_command"] is True
+    assert consume_response.json()["Command"] == "OFF"
+    assert after_consume_response.json()["Command"] == "NA"
+    assert after_consume_response.json()["has_command"] is False
+
+    assert on_response.status_code == 200
+    assert on_response.json()["Command"] == "ON"
+    assert on_response.json()["start"] is True
+    assert plain_response.text == "ON"
+    assert after_plain_response.json()["Command"] == "NA"
+
+    command = latest_command()
+    assert command is not None
+    assert command.DeviceId == "CMD-1"
+    assert command.Command == "NA"
+    assert command.UpdatedDate is not None
+
+
+def test_meter_command_poll_without_command_returns_na_sql():
+    reset_database()
+
+    with TestClient(app) as client:
+        response = client.get("/commands/meter", params={"MeterId": "UNKNOWN"})
+        plain_response = client.get("/commands/meter/plain", params={"MeterId": "UNKNOWN"})
+        after_plain_response = client.get("/commands/meter", params={"MeterId": "UNKNOWN"})
+
+    assert response.status_code == 200
+    assert response.json()["DeviceId"] == "UNKNOWN"
+    assert response.json()["Command"] == "NA"
+    assert response.json()["command"] == "NA"
+    assert response.json()["start"] is False
+    assert response.json()["stop"] is False
+    assert response.json()["has_command"] is False
+    assert plain_response.text == "NA"
+    assert after_plain_response.json()["Command"] == "NA"
+
+
+def test_meter_command_uses_firestore_current_doc_and_resets_after_modem_poll(monkeypatch):
+    reset_database()
+    fake_client = FakeFirestoreClient()
+    os.environ["STORAGE_BACKEND"] = "firestore"
+    get_settings.cache_clear()
+
+    from app import firestore_store
+
+    monkeypatch.setattr(firestore_store, "get_firestore_client", lambda: fake_client)
+
+    try:
+        with TestClient(app) as client:
+            set_response = client.post(
+                "/commands/meter",
+                json={"MeterId": "FS-CMD/1", "command": "OFF", "source": "test"},
+            )
+            peek_response = client.get("/commands/meter", params={"DeviceId": "FS-CMD/1"})
+            plain_response = client.get("/commands/meter/plain", params={"DeviceId": "FS-CMD/1"})
+            after_plain_response = client.get("/commands/meter", params={"DeviceId": "FS-CMD/1"})
+
+        assert set_response.status_code == 200
+        set_body = set_response.json()
+        assert set_body["id"].startswith("meter_")
+        assert set_body["DeviceId"] == "FS-CMD/1"
+        assert set_body["MeterId"] == "FS-CMD/1"
+        assert set_body["Command"] == "OFF"
+        assert set_body["command"] == "OFF"
+        assert set_body["start"] is False
+        assert set_body["stop"] is True
+        assert set_body["storage_backend"] == "firestore"
+
+        assert peek_response.json()["Command"] == "OFF"
+        assert plain_response.text == "OFF"
+        assert after_plain_response.json()["Command"] == "NA"
+        assert after_plain_response.json()["has_command"] is False
+        assert len(fake_client.collection("meter_commands").documents) == 1
+        assert len(fake_client.collection("meter_command_events").documents) == 2
+    finally:
+        os.environ["STORAGE_BACKEND"] = "sql"
+        get_settings.cache_clear()
+
+
+def test_suntask_dashboard_device_and_csv_endpoints():
+    reset_database()
+
+    with TestClient(app) as client:
+        client.post("/meter", json={"MeterId": "SUN-1", "KWH": 5, "VR": 230, "IR": 10, "HZ": 49.9})
+        client.post("/meter", json={"MeterId": "SUN-2", "KWH": 2})
+        summary_response = client.get("/dashboard/summary")
+        devices_response = client.get("/devices")
+        detail_response = client.get("/devices/SUN-1")
+        latest_response = client.get("/devices/SUN-1/latest")
+        readings_response = client.get("/devices/SUN-1/readings")
+        dashboard_response = client.get("/devices/SUN-1/dashboard")
+        csv_response = client.get("/devices.csv")
+
+    summary = summary_response.json()
+    assert summary_response.status_code == 200
+    assert summary["total_users"] == 2
+    assert summary["devices"] == 2
+    assert len(summary["live_telemetry_nodes"]) == 2
+
+    devices = devices_response.json()
+    assert devices["count"] == 2
+    assert {item["DeviceId"] for item in devices["items"]} == {"SUN-1", "SUN-2"}
+
+    assert detail_response.json()["DeviceId"] == "SUN-1"
+    assert latest_response.json()["MeterId"] == "SUN-1"
+    assert readings_response.json()["count"] == 1
+
+    dashboard = dashboard_response.json()
+    assert dashboard["device"]["DeviceId"] == "SUN-1"
+    assert dashboard["latest_reading"]["MeterId"] == "SUN-1"
+    assert dashboard["calculations"]["today_generation_kwh"] == 5
+    assert dashboard["ac_output"]["ac_voltage"] == 230
+    assert isinstance(dashboard["active_faults"], list)
+    assert isinstance(dashboard["chart"], list)
+
+    assert csv_response.status_code == 200
+    assert "DeviceId,SerialNumber,IMEI,Status,LastUpdated,PayloadType" in csv_response.text
+    assert "SUN-1" in csv_response.text
+
+
+def test_suntask_user_profile_and_login_endpoints_are_safe(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_LOGIN_ID", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOGIN_PASSWORD", raising=False)
+
+    with TestClient(app) as client:
+        users_response = client.get("/users")
+        profile_response = client.get("/profile")
+        login_response = client.post("/auth/login", json={"id": "energia-admin", "password": "secret"})
+
+    users_body = users_response.json()
+    assert users_body["count"] == 2
+    assert "password" not in users_body["items"][0]
+    assert profile_response.json()["id"] == "energia-admin"
+    assert login_response.status_code == 503
+
+
+def test_suntask_login_uses_env_credentials(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_LOGIN_ID", "admin")
+    monkeypatch.setenv("DASHBOARD_LOGIN_PASSWORD", "correct-password")
+
+    with TestClient(app) as client:
+        invalid_response = client.post("/auth/login", json={"id": "admin", "password": "wrong"})
+        valid_response = client.post("/auth/login", json={"id": "admin", "password": "correct-password"})
+
+    assert invalid_response.status_code == 401
+    assert valid_response.status_code == 200
+    assert valid_response.json()["authenticated"] is True
+    assert "password" not in valid_response.json()["user"]
+
 class FakeFirestoreClient:
     def __init__(self):
         self.collections = {}
@@ -481,7 +654,7 @@ class FakeCollection:
     def stream(self):
         documents = list(self.documents.items())
         if self.order_field:
-            documents.sort(key=lambda item: item[1].get(self.order_field) or "", reverse=True)
+            documents.sort(key=lambda item: (item[1].get(self.order_field) or "", item[0]), reverse=True)
 
         if self.limit_count is not None:
             documents = documents[: self.limit_count]
@@ -502,11 +675,19 @@ class FakeDocumentReference:
 
         self.collection.documents[self.id] = dict(data)
 
+    def get(self):
+        data = self.collection.documents.get(self.id)
+        return FakeSnapshot(self.id, data)
+
 
 class FakeSnapshot:
     def __init__(self, document_id, data):
         self.id = document_id
         self._data = data
+        self.exists = data is not None
 
     def to_dict(self):
+        if self._data is None:
+            return None
+
         return dict(self._data)

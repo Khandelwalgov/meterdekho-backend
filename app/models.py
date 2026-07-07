@@ -91,6 +91,15 @@ class ApiRawLog(Base):
     status = Column(String(32), nullable=False, default="received")
     error_message = Column(Text, nullable=True)
 
+class MeterCommand(Base):
+    __tablename__ = "meter_commands"
+
+    ID = Column(Integer, primary_key=True, autoincrement=True)
+    DeviceId = Column(String(128), nullable=False, unique=True, index=True)
+    Command = Column(String(16), nullable=False, default="NA")
+    UpdatedDate = Column(DateTime, nullable=False, default=utc_now_naive, index=True)
+    source = Column(String(64), nullable=True)
+    raw_payload_json = Column(Text, nullable=True)
 
 METER_READING_COLUMNS = [
     "ID",
@@ -165,4 +174,13 @@ API_RAW_LOG_COLUMNS = [
     "parsed_meter_id",
     "status",
     "error_message",
+]
+
+METER_COMMAND_COLUMNS = [
+    "ID",
+    "DeviceId",
+    "Command",
+    "UpdatedDate",
+    "source",
+    "raw_payload_json",
 ]
